@@ -109,3 +109,72 @@ func TestRollback(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestTransfer(t *testing.T) {
+	c := defaults()
+	c.Node = "old"
+	from := testStore(t, c)
+	c.Node = "new"
+	to := testStore(t, c)
+	now := time.Now()
+	for _, n := range []Node{from.Me, to.Me} {
+		if e := from.register(n, now); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := from.write(func(b *bucket) error { return from.note(b, Note{Text: "transfer", At: now.Unix()}) }); e != nil {
+		t.Fatal(e)
+	}
+	before := to.Me.ID
+	path := from.db.Path()
+	from.db.Close()
+	if e := to.importCollector(path); e != nil {
+		t.Fatal(e)
+	}
+	notes, _ := to.notes(2)
+	if len(notes) != 1 || notes[0].Text != "transfer" {
+		t.Fatal(notes)
+	}
+	if e := to.view(func(b *bucket) error {
+		if string(b.Get([]byte("id"))) != before {
+			t.Fatal("local identity overwritten")
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+}
+func TestLostACKRestart(t *testing.T) {
+	c := defaults()
+	c.Node = "agent"
+	ag := testStore(t, c)
+	s := testStore(t, c)
+	now := time.Now()
+	if e := s.register(ag.Me, now); e != nil {
+		t.Fatal(e)
+	}
+	if e := ag.record(Monitor{}, nil, []Event{{At: now.Unix(), Start: now.Unix(), Value: 96, Limit: 90}}, false, now); e != nil {
+		t.Fatal(e)
+	}
+	send := func(p Packet) error { return s.accept(ag.Me, p, now) }
+	if e := ag.drain(func(p Packet) error {
+		if e := send(p); e != nil {
+			t.Fatal(e)
+		}
+		return context.Canceled
+	}); e == nil {
+		t.Fatal("lost ACK")
+	}
+	ag.db.Close()
+	again, e := openStore(ag.c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer again.db.Close()
+	if e = again.drain(send); e != nil {
+		t.Fatal(e)
+	}
+	if notes, _ := s.notes(10); len(notes) != 1 {
+		t.Fatal(notes)
+	}
+}

@@ -22,7 +22,7 @@ const usage = `server-monitor [run|check|version|status|test-notify|cleanup]
 server-monitor cert init --domain monitor.example.com
 server-monitor cert renew --domain monitor.example.com
 server-monitor cert info
-server-monitor report YYYY-MM-DD
+server-monitor report YYYY-MM-DD [--queue]\nserver-monitor import-collector BACKUP.db --replace-collector-data
 Run from the directory containing config.toml and the role PEM.
 status, cleanup and report read the local database with the service stopped.`
 
@@ -80,7 +80,7 @@ func cli(args []string) error {
 		default:
 			return errors.New(usage)
 		}
-	case "run", "status", "cleanup", "report", "test-notify", "check":
+	case "import-collector", "run", "status", "cleanup", "report", "test-notify", "check":
 	default:
 		return errors.New(usage)
 	}
@@ -94,12 +94,24 @@ func cli(args []string) error {
 		}
 		return sender(c).Send(context.Background(), "ServerMonitor · "+c.Node+" 飞书通知测试", rand.Text(), false)
 	}
-	if cmd == "status" || cmd == "cleanup" || cmd == "report" {
+	if cmd == "import-collector" || cmd == "status" || cmd == "cleanup" || cmd == "report" {
 		s, e := openStore(c)
 		if e != nil {
 			return e
 		}
 		defer s.db.Close()
+		if cmd == "import-collector" {
+			if !c.Server || len(args) != 3 || args[2] != "--replace-collector-data" {
+				return errors.New(usage)
+			}
+			return s.importCollector(args[1])
+		}
+		if cmd == "report" && len(args) == 3 && args[2] == "--queue" && c.Server {
+			if _, e = time.Parse(time.DateOnly, args[1]); e != nil {
+				return e
+			}
+			return s.enqueueReport(args[1], time.Now(), true)
+		}
 		if cmd == "cleanup" {
 			return s.cleanup(time.Now())
 		}
