@@ -45,20 +45,29 @@ func reportText(b *bucket, day string) (string, error) {
 		} else {
 			fmt.Fprintf(&body, "\n覆盖 CPU %s · 网络 %s", cpu, network)
 		}
-		cpuAlerts, netAlerts, cpuPeak, netPeak := "—", "—", "—", "—"
-		if d.CPUSec > 0 {
-			cpuAlerts = fmt.Sprintf("%d 次", d.CPUAlerts)
-			if d.CPU.At != 0 {
-				cpuPeak = fmt.Sprintf("%.1f%%", d.CPU.Max)
-			}
+		var alerts []string
+		if d.CPUSec == 0 {
+			alerts = append(alerts, "CPU 告警 —")
+		} else if d.CPUAlerts > 0 {
+			alerts = append(alerts, fmt.Sprintf("CPU 告警 %d 次", d.CPUAlerts))
 		}
-		if d.NetSec > 0 {
-			netAlerts = fmt.Sprintf("%d 次", d.NetAlerts)
-			if d.Total.At != 0 {
-				netPeak = fmt.Sprintf("%.2f Mbps", d.Total.Max)
-			}
+		if d.NetSec == 0 {
+			alerts = append(alerts, "网络告警 —")
+		} else if d.NetAlerts > 0 {
+			alerts = append(alerts, fmt.Sprintf("网络告警 %d 次", d.NetAlerts))
 		}
-		fmt.Fprintf(&body, "\nCPU 告警 %s · 网络告警 %s\n峰值 CPU %s · 峰值网络 %s", cpuAlerts, netAlerts, cpuPeak, netPeak)
+		if len(alerts) > 0 {
+			fmt.Fprintf(&body, "\n%s", strings.Join(alerts, " · "))
+		}
+
+		cpuPeak, netPeak := "—", "—"
+		if d.CPUSec > 0 && d.CPU.At != 0 {
+			cpuPeak = fmt.Sprintf("%.1f%%", d.CPU.Max)
+		}
+		if d.NetSec > 0 && d.Total.At != 0 {
+			netPeak = fmt.Sprintf("%.2f Mbps", d.Total.Max)
+		}
+		fmt.Fprintf(&body, "\n峰值 CPU %s · 峰值网络 %s", cpuPeak, netPeak)
 	}
 	return body.String(), nil
 }
