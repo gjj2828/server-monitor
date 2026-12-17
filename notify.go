@@ -1,0 +1,209 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type Sender interface {
+	Send(context.Context, string, string, bool) error
+}
+type Feishu struct {
+	Base, App, Secret, Open string
+	token                   string
+	expires                 time.Time
+}
+
+func sender(c Config) *Feishu {
+	return &Feishu{Base: "https://open.feishu.cn/open-apis", App: c.Feishu.App, Secret: c.Feishu.Secret, Open: c.Feishu.Open}
+}
+
+type response struct {
+	Code   *int
+	Token  string `json:"tenant_access_token"`
+	Expire int
+}
+
+func (f *Feishu) post(ctx context.Context, path string, body any, auth bool) (response, error) {
+	var v response
+	data, e := json.Marshal(body)
+	if e != nil {
+		return v, e
+	}
+	req, e := http.NewRequestWithContext(ctx, "POST", f.Base+path, bytes.NewReader(data))
+	if e != nil {
+		return v, e
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if auth {
+		req.Header.Set("Authorization", "Bearer "+f.token)
+	}
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, e := client.Do(req)
+	if e != nil {
+		return v, e
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		if res.StatusCode == 401 {
+			f.token = ""
+		}
+		return v, fmt.Errorf("Feishu HTTP %d", res.StatusCode)
+	}
+	if e = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&v); e != nil {
+		return v, e
+	}
+	if v.Code == nil {
+		return v, errors.New("missing Feishu result code")
+	}
+	if *v.Code != 0 {
+		if *v.Code == 99991663 || *v.Code == 99991664 || *v.Code == 99991668 {
+			f.token = ""
+		}
+		return v, fmt.Errorf("Feishu code %d", *v.Code)
+	}
+	return v, nil
+}
+func (f *Feishu) Send(ctx context.Context, text, id string, card bool) error {
+	if f.token == "" || time.Now().After(f.expires) {
+		r, e := f.post(ctx, "/auth/v3/tenant_access_token/internal", map[string]string{"app_id": f.App, "app_secret": f.Secret}, false)
+		if e != nil {
+			return e
+		}
+		if r.Token == "" {
+			return errors.New("empty tenant token")
+		}
+		f.token = r.Token
+		f.expires = time.Now().Add(time.Duration(r.Expire-60) * time.Second)
+	}
+	typ := "text"
+	var content any = map[string]string{"text": text}
+	if card {
+		typ = "interactive"
+		content = map[string]any{"header": map[string]any{"template": "blue", "title": map[string]string{"tag": "plain_text", "content": "ServerMonitor · 每日汇总"}}, "elements": []any{map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": text}}}}
+	}
+	raw, e := json.Marshal(content)
+	if e != nil {
+		return e
+	}
+	_, e = f.post(ctx, "/im/v1/messages?receive_id_type=open_id", map[string]string{"receive_id": f.Open, "msg_type": typ, "content": string(raw), "uuid": id}, true)
+	return e
+}
+
+type limiter []time.Time
+
+func (l *limiter) allow(c Config, now time.Time) bool {
+	var recent int
+	for len(*l) > 0 && now.Sub((*l)[0]) >= time.Minute {
+		*l = (*l)[1:]
+	}
+	for _, t := range *l {
+		if now.Sub(t) < time.Second {
+			recent++
+		}
+	}
+	if recent >= c.Notify.Second || len(*l) >= c.Notify.Minute {
+		return false
+	}
+	*l = append(*l, now)
+	return true
+}
+
+type batch struct {
+	Notes    []Note
+	Text, ID string
+	Card     bool
+}
+
+func (s *Store) nextBatch(now time.Time) (batch, error) {
+	notes, e := s.notes(100)
+	if e != nil || len(notes) == 0 {
+		return batch{}, e
+	}
+	report := notes[0].Report
+	if !report && now.Sub(time.Unix(notes[0].At, 0)) < s.c.Notify.Merge {
+		return batch{}, nil
+	}
+	var a batch
+	var lines []string
+	groups := map[string]int{}
+	size := 0
+	for _, n := range notes {
+		if n.Report != report || size+len(n.Text)+2 > 6400 {
+			break
+		}
+		a.Notes = append(a.Notes, n)
+		size += len(n.Text) + 2
+		if i, ok := groups[n.Group]; ok && n.Group != "" {
+			lines[i] = n.Text
+		} else {
+			groups[n.Group] = len(lines)
+			lines = append(lines, n.Text)
+		}
+		if report || s.c.Notify.Merge == 0 {
+			break
+		}
+	}
+	a.Text = strings.Join(lines, "\n\n")
+	a.Card = report && s.c.Report.Format == "card"
+	hash := sha256.Sum256([]byte(s.Me.ID + notes[0].Key + a.Text))
+	a.ID = fmt.Sprintf("%x", hash[:16])
+	return a, nil
+}
+func (s *Store) deliver(ctx context.Context, f Sender) {
+	var l limiter
+	var current batch
+	var retry time.Time
+	backoff := 5 * time.Second
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			if now.Before(retry) {
+				continue
+			}
+			if len(current.Notes) == 0 {
+				var e error
+				current, e = s.nextBatch(now)
+				if e != nil {
+					log.Print(e)
+					continue
+				}
+			}
+			if len(current.Notes) == 0 || !l.allow(s.c, now) {
+				continue
+			}
+			e := f.Send(ctx, current.Text, current.ID, current.Card)
+			if e == nil {
+				e = s.write(func(b *bucket) error {
+					for _, n := range current.Notes {
+						if e := b.Delete([]byte(n.Key)); e != nil {
+							return e
+						}
+					}
+					return nil
+				})
+			}
+			if e != nil {
+				log.Printf("notification: %v, retry in %s", e, backoff)
+				retry = time.Now().Add(backoff)
+				backoff = min(5*time.Minute, 2*backoff)
+				continue
+			}
+			current = batch{}
+			backoff = 5 * time.Second
+		}
+	}
+}
