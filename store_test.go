@@ -1,0 +1,92 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func testStore(t *testing.T, c Config) *Store {
+	t.Helper()
+	c.Storage.Dir = filepath.Join(t.TempDir(), "data")
+	s, e := openStore(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { s.db.Close() })
+	return s
+}
+func TestReplay(t *testing.T) {
+	c := defaults()
+	c.Node = "hk"
+	s := testStore(t, c)
+	now := time.Now()
+	if e := s.register(s.Me, now); e != nil {
+		t.Fatal(e)
+	}
+	p := Packet{Kind: alert, ID: 2, Event: Event{Metric: 0, At: now.Unix(), Start: now.Unix(), Limit: 90, Value: 98}}
+	for range 2 {
+		if e := s.accept(s.Me, p, now); e != nil {
+			t.Fatal(e)
+		}
+	}
+	notes, e := s.notes(10)
+	if e != nil || len(notes) != 1 {
+		t.Fatal(e, notes)
+	}
+	if e = s.cleanup(now.Add(48 * time.Hour)); e != nil {
+		t.Fatal(e)
+	}
+	if notes, _ = s.notes(10); len(notes) != 0 {
+		t.Fatal(notes)
+	}
+}
+func TestFrames(t *testing.T) {
+	b := new(bytes.Buffer)
+	p := Packet{Kind: ping, ID: 5}
+	if e := sendFrame(b, p); e != nil {
+		t.Fatal(e)
+	}
+	if q, e := readFrame(b); e != nil || q.ID != 5 {
+		t.Fatal(q, e)
+	}
+	b.Write(make([]byte, 20))
+	if _, e := readFrame(b); e == nil {
+		t.Fatal("invalid header")
+	}
+}
+func TestWire(t *testing.T) {
+	c := defaults()
+	c.Node = "hk"
+	s := testStore(t, c)
+	server, agent := identities(t)
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	done := make(chan error, 1)
+	go func() {
+		conn, e := l.Accept()
+		if e == nil {
+			e = s.serve(context.Background(), tls.Server(conn, server))
+		}
+		done <- e
+	}()
+	conn, e := tls.Dial("tcp", l.Addr().String(), agent)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = exchange(conn, Packet{Kind: register, Node: s.Me}); e != nil {
+		t.Fatal(e)
+	}
+	if e = exchange(conn, Packet{Kind: ping}); e != nil {
+		t.Fatal(e)
+	}
+	conn.Close()
+	<-done
+}
