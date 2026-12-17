@@ -22,7 +22,8 @@ const usage = `server-monitor [run|check|version|status|test-notify|cleanup]
 server-monitor cert init --domain monitor.example.com
 server-monitor cert renew --domain monitor.example.com
 server-monitor cert info
-server-monitor report YYYY-MM-DD [--queue]\nserver-monitor import-collector BACKUP.db --replace-collector-data
+server-monitor report YYYY-MM-DD [--queue]
+server-monitor import-collector BACKUP.db --replace-collector-data
 Run from the directory containing config.toml and the role PEM.
 status, cleanup and report read the local database with the service stopped.`
 

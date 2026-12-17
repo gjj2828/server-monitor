@@ -178,3 +178,55 @@ func TestLostACKRestart(t *testing.T) {
 		t.Fatal(notes)
 	}
 }
+
+func TestFleetLifecycle(t *testing.T) {
+	c := defaults()
+	c.Node = "local"
+	c.Notify.Join = true
+	c.Notify.Offline = true
+	c.Notify.Online = true
+	s := testStore(t, c)
+	now := time.Now().In(zone)
+	n := Node{ID: "0123456789abcdef0123456789abcdef", Name: "A"}
+	if e := s.register(n, now); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.offline(now.Add(6 * time.Minute)); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.offline(now.Add(7 * time.Minute)); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.register(n, now.Add(8*time.Minute)); e != nil {
+		t.Fatal(e)
+	}
+	if notes, e := s.notes(10); len(notes) != 3 || e != nil {
+		t.Fatal(notes, e)
+	}
+}
+func TestDailyCleanup(t *testing.T) {
+	c := defaults()
+	c.Node = "local"
+	s := testStore(t, c)
+	now := time.Now()
+	if e := s.register(s.Me, now); e != nil {
+		t.Fatal(e)
+	}
+	for i, days := range []int{61, 1} {
+		if e := s.accept(s.Me, Packet{Kind: final, ID: uint64(i + 1), Day: Day{Final: true, Date: date(now.AddDate(0, 0, -days))}}, now); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := s.cleanup(now); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.view(func(b *bucket) error {
+		days, e := list[Day](b, "day/", 10)
+		if len(days) != 1 || days[0].Date != date(now.AddDate(0, 0, -1)) {
+			t.Fatal(days)
+		}
+		return e
+	}); e != nil {
+		t.Fatal(e)
+	}
+}
