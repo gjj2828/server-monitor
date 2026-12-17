@@ -1,0 +1,12 @@
+/server-monitor
+/dist/
+/generated/
+config.toml
+/data/
+*.pem
+*.crt
+*.key
+*.db*
+*.test
+*.out
+.env*
