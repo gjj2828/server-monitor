@@ -95,12 +95,14 @@ func (s *Store) schedule(now time.Time) error {
 	if !s.c.Report.Enabled {
 		return nil
 	}
+	return s.enqueueReport(s.due(now), now, false)
+}
+func (s *Store) due(now time.Time) string {
 	local := now.In(zone)
 	if local.Format("15:04") < s.c.Report.Time {
-		return nil
+		return date(local.AddDate(0, 0, -2))
 	}
-	day := date(local.AddDate(0, 0, -1))
-	return s.enqueueReport(day, now, false)
+	return date(local.AddDate(0, 0, -1))
 }
 func (s *Store) enqueueReport(day string, now time.Time, force bool) error {
 	return s.write(func(b *bucket) error {

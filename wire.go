@@ -114,7 +114,7 @@ func (s *Store) serve(ctx context.Context, conn *tls.Conn) error {
 		return errors.New("register first")
 	}
 	n := first.Node
-	if e = s.register(n, time.Now()); e != nil {
+	if e = s.register(n, time.Now(), first.ID); e != nil {
 		return e
 	}
 	if e = sendFrame(conn, Packet{Kind: ack, ID: first.ID}); e != nil {
@@ -177,7 +177,11 @@ func (s *Store) session(ctx context.Context, cfg *tls.Config, ready func()) erro
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	if e = exchange(conn, Packet{Kind: register, Node: s.Me}); e != nil {
+	var seq uint64
+	if e = s.view(func(b *bucket) error { seq = b.Sequence(); return nil }); e != nil {
+		return e
+	}
+	if e = exchange(conn, Packet{Kind: register, Node: s.Me, ID: seq}); e != nil {
 		return e
 	}
 	ready()

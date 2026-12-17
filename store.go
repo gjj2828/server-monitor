@@ -48,6 +48,9 @@ type Note struct {
 	At        int64
 	Report    bool
 	Group     string
+	RetryAt   int64
+	Attempts  int
+	BatchID   string
 }
 type Store struct {
 	db *bolt.DB
@@ -223,7 +226,7 @@ func (s *Store) drain(deliver func(Packet) error) error {
 	}
 	return nil
 }
-func (s *Store) register(n Node, now time.Time) error {
+func (s *Store) register(n Node, now time.Time, sequence ...uint64) error {
 	raw, e := hex.DecodeString(n.ID)
 	if e != nil || len(raw) != 16 || !validName(n.Name) {
 		return errors.New("invalid node")
@@ -240,6 +243,9 @@ func (s *Store) register(n Node, now time.Time) error {
 			} else if v.Node.Name == n.Name {
 				return errors.New("duplicate node_id")
 			}
+		}
+		if len(sequence) > 0 && sequence[0] < m.Seq {
+			return fmt.Errorf("node %q database rolled back (sequence %d < %d)", n.Name, sequence[0], m.Seq)
 		}
 		if m.First == 0 {
 			if len(members) >= 1024 {

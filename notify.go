@@ -125,7 +125,26 @@ type batch struct {
 }
 
 func (s *Store) nextBatch(now time.Time) (batch, error) {
-	notes, e := s.notes(100)
+	var notes []Note
+	e := s.view(func(b *bucket) error {
+		cur := b.Cursor()
+		prefix := []byte("notify/")
+		for k, v := cur.Seek(prefix); bytes.HasPrefix(k, prefix) && len(notes) < 100; k, v = cur.Next() {
+			var n Note
+			if err := json.Unmarshal(v, &n); err != nil {
+				return err
+			}
+			ttl := int64(86400)
+			if n.Report {
+				ttl *= int64(s.c.Storage.Pending)
+			}
+			if now.Unix()-n.At > ttl || now.Unix() < n.RetryAt {
+				continue
+			}
+			notes = append(notes, n)
+		}
+		return nil
+	})
 	if e != nil || len(notes) == 0 {
 		return batch{}, e
 	}
@@ -138,7 +157,7 @@ func (s *Store) nextBatch(now time.Time) (batch, error) {
 	groups := map[string]int{}
 	size := 0
 	for _, n := range notes {
-		if n.Report != report || size+len(n.Text)+2 > 6400 {
+		if n.BatchID != notes[0].BatchID || n.Report != report || size+len(n.Text)+2 > 6400 {
 			break
 		}
 		a.Notes = append(a.Notes, n)
@@ -157,13 +176,29 @@ func (s *Store) nextBatch(now time.Time) (batch, error) {
 	a.Card = report && s.c.Report.Format == "card"
 	hash := sha256.Sum256([]byte(s.Me.ID + notes[0].Key + a.Text))
 	a.ID = fmt.Sprintf("%x", hash[:16])
+	if notes[0].BatchID != "" {
+		a.ID = notes[0].BatchID
+	}
 	return a, nil
+}
+func (s *Store) retryBatch(a batch, now time.Time) error {
+	return s.write(func(b *bucket) error {
+		for _, n := range a.Notes {
+			if b.Get([]byte(n.Key)) == nil {
+				continue
+			}
+			n.BatchID = a.ID
+			n.RetryAt = now.Unix() + int64(min(300, 5<<min(n.Attempts, 6)))
+			n.Attempts++
+			if e := put(b, n.Key, n); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
 }
 func (s *Store) deliver(ctx context.Context, f Sender) {
 	var l limiter
-	var current batch
-	var retry time.Time
-	backoff := 5 * time.Second
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -171,22 +206,19 @@ func (s *Store) deliver(ctx context.Context, f Sender) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			if now.Before(retry) {
+			current, e := s.nextBatch(now)
+			if e != nil {
+				log.Print(e)
 				continue
-			}
-			if len(current.Notes) == 0 {
-				var e error
-				current, e = s.nextBatch(now)
-				if e != nil {
-					log.Print(e)
-					continue
-				}
 			}
 			if len(current.Notes) == 0 || !l.allow(s.c, now) {
 				continue
 			}
-			e := f.Send(ctx, current.Text, current.ID, current.Card)
-			if e == nil {
+			e = f.Send(ctx, current.Text, current.ID, current.Card)
+			if e != nil {
+				log.Printf("notification failed, scheduled retry: %v", e)
+				e = s.retryBatch(current, time.Now())
+			} else {
 				e = s.write(func(b *bucket) error {
 					for _, n := range current.Notes {
 						if e := b.Delete([]byte(n.Key)); e != nil {
@@ -197,13 +229,8 @@ func (s *Store) deliver(ctx context.Context, f Sender) {
 				})
 			}
 			if e != nil {
-				log.Printf("notification: %v, retry in %s", e, backoff)
-				retry = time.Now().Add(backoff)
-				backoff = min(5*time.Minute, 2*backoff)
-				continue
+				log.Print(e)
 			}
-			current = batch{}
-			backoff = 5 * time.Second
 		}
 	}
 }

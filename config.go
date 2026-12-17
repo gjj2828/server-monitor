@@ -105,7 +105,10 @@ func defaults() Config {
 	c.Report.Enabled = true
 	c.Report.Time = "06:00"
 	c.Report.Format = "card"
-	c.Storage.Dir = "data"
+	c.Storage.Dir = os.Getenv("STATE_DIRECTORY")
+	if c.Storage.Dir == "" {
+		c.Storage.Dir = "data"
+	}
 	c.Storage.Days = 60
 	c.Storage.Pending = 7
 	c.Storage.Limit = 10000

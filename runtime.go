@@ -54,7 +54,7 @@ func (s *Store) run(parent context.Context, cfg *tls.Config, l net.Listener, f S
 	cleanup := time.NewTicker(c.Storage.Cleanup)
 	defer cleanup.Stop()
 	var scheduled string
-	missed := started.In(zone).Format("15:04") >= c.Report.Time
+	startupDue := s.due(started)
 	for {
 		select {
 		case <-ctx.Done():
@@ -94,11 +94,11 @@ func (s *Store) run(parent context.Context, cfg *tls.Config, l net.Listener, f S
 					return e
 				}
 			}
-			if scheduled != date(now) && now.In(zone).Format("15:04") >= c.Report.Time && (!missed || now.Sub(started) >= 5*time.Minute) {
+			if due := s.due(now); c.Report.Enabled && scheduled != due && (due != startupDue || now.Sub(started) >= 5*time.Minute) {
 				if e = s.schedule(now); e != nil {
 					return e
 				}
-				scheduled = date(now)
+				scheduled = due
 			}
 		}
 	}

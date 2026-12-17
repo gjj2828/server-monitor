@@ -90,3 +90,22 @@ func TestWire(t *testing.T) {
 	conn.Close()
 	<-done
 }
+
+func TestRollback(t *testing.T) {
+	c := defaults()
+	c.Node = "HK"
+	s := testStore(t, c)
+	now := time.Now()
+	if e := s.register(s.Me, now); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.accept(s.Me, Packet{Kind: snapshot, ID: 5, Day: Day{Date: date(now)}}, now); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.register(s.Me, now, 4); e == nil {
+		t.Fatal("stale database accepted")
+	}
+	if e := s.register(s.Me, now, 5); e != nil {
+		t.Fatal(e)
+	}
+}

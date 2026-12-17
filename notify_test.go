@@ -70,3 +70,56 @@ func TestLimit(t *testing.T) {
 		t.Fatal(l)
 	}
 }
+
+func TestRetryDoesNotBlockAlerts(t *testing.T) {
+	c := defaults()
+	c.Notify.Merge = 0
+	s := testStore(t, c)
+	now := time.Now()
+	add := func(text string, report bool) {
+		if e := s.write(func(b *bucket) error { return s.note(b, Note{Text: text, Report: report, At: now.Unix()}) }); e != nil {
+			t.Fatal(e)
+		}
+	}
+	add("broken", true)
+	first, _ := s.nextBatch(now)
+	if e := s.retryBatch(first, now); e != nil {
+		t.Fatal(e)
+	}
+	add("fresh", false)
+	next, e := s.nextBatch(now.Add(time.Second))
+	if e != nil || next.Text != "fresh" {
+		t.Fatal(next, e)
+	}
+	if next, _ = s.nextBatch(now.Add(6 * time.Second)); next.Text != "broken" || next.ID != first.ID {
+		t.Fatal(next)
+	}
+	if next, _ = s.nextBatch(now.Add(8 * 24 * time.Hour)); len(next.Notes) != 0 {
+		t.Fatal("expired notes sent")
+	}
+}
+func TestSystemd(t *testing.T) {
+	t.Setenv("STATE_DIRECTORY", "/var/lib/server-monitor")
+	if defaults().Storage.Dir != "/var/lib/server-monitor" {
+		t.Fatal("default directory not writable in service")
+	}
+}
+
+func TestCatchupBeforeSix(t *testing.T) {
+	c := defaults()
+	c.Node = "hk"
+	s := testStore(t, c)
+	today := time.Date(2026, 1, 2, 1, 0, 0, 0, zone)
+	if e := s.register(s.Me, today.Add(-48*time.Hour)); e != nil {
+		t.Fatal(e)
+	}
+	for _, now := range []time.Time{today, today.Add(time.Minute), today.Add(5 * time.Hour)} {
+		if e := s.schedule(now); e != nil {
+			t.Fatal(e)
+		}
+	}
+	notes, e := s.notes(10)
+	if e != nil || len(notes) != 2 || !strings.Contains(notes[0].Text, "2025-12-31") || !strings.Contains(notes[1].Text, "2026-01-01") {
+		t.Fatal(notes, e)
+	}
+}
