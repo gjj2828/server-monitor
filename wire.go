@@ -30,7 +30,7 @@ func sendFrame(w io.Writer, p Packet) error {
 		payload = p.Day
 	case alert, recovery:
 		payload = p.Event
-	case ping, ack:
+	case ping, ack, rejected:
 	default:
 		return errors.New("unknown type")
 	}
@@ -69,7 +69,7 @@ func readFrame(r io.Reader) (Packet, error) {
 		dest = &p.Day
 	case alert, recovery:
 		dest = &p.Event
-	case ack, ping:
+	case ack, ping, rejected:
 		if n != 0 {
 			return p, errors.New("unexpected data")
 		}
@@ -92,6 +92,9 @@ func exchange(conn net.Conn, p Packet) error {
 	reply, e := readFrame(conn)
 	if e != nil {
 		return e
+	}
+	if reply.Kind == rejected && reply.ID == p.ID && p.Kind != register && p.Kind != ping {
+		return errRejected
 	}
 	if reply.Kind != ack || reply.ID != p.ID {
 		return errors.New("invalid ACK")
@@ -126,14 +129,17 @@ func (s *Store) serve(ctx context.Context, conn *tls.Conn) error {
 		if e != nil {
 			return e
 		}
-		if p.Kind == register || p.Kind == ack {
+		if p.Kind == register || p.Kind == ack || p.Kind == rejected {
 			return errors.New("unexpected client frame")
 		}
-		if e = s.accept(n, p, time.Now()); e != nil {
+		result := ack
+		if e = s.accept(n, p, time.Now()); errors.Is(e, errRejected) {
+			result = rejected
+		} else if e != nil {
 			return e
 		}
 		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if e = sendFrame(conn, Packet{Kind: ack, ID: p.ID}); e != nil {
+		if e = sendFrame(conn, Packet{Kind: result, ID: p.ID}); e != nil {
 			return e
 		}
 		select {

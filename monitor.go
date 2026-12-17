@@ -161,6 +161,7 @@ type Day struct {
 	Fired                            [3]bool
 }
 type Event struct {
+	ID               string // Stable across retries, independent of the database sequence.
 	Metric           int
 	Value, Limit     float64
 	At, Start        int64

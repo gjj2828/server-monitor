@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -13,7 +14,7 @@ func coverage(seconds float64) string {
 }
 
 func reportText(b *bucket, day string) (string, error) {
-	nodes, e := list[Member](b, "node/", 1024)
+	nodes, e := list[Member](b, "node/", math.MaxInt)
 	if e != nil {
 		return "", e
 	}
@@ -24,13 +25,16 @@ func reportText(b *bucket, day string) (string, error) {
 		if e := get(b, "day/"+day+"/"+m.Node.ID, &d); e != nil {
 			return "", e
 		}
-		if d.Date == "" && date(time.Unix(m.First, 0)) > day {
+		if d.Date == "" && (date(time.Unix(m.First, 0)) > day || m.Retired != 0 && date(time.Unix(m.Retired, 0)) <= day) {
 			continue
 		}
 		if body.Len() == 0 {
 			fmt.Fprintf(&body, "监控日报 %s", day)
 		}
 		fmt.Fprintf(&body, "\n\n%s", m.Node.Name)
+		if m.Retired != 0 && date(time.Unix(m.Retired, 0)) == day {
+			body.WriteString("（已退役）")
+		}
 		if d.Date == "" {
 			body.WriteString(" · 缺报")
 			continue

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ type Node struct{ ID, Name string }
 type Member struct {
 	Node        Node
 	First, Last int64
+	Retired     int64
 	Seq         uint64
 	Down        bool
 }
@@ -41,6 +43,7 @@ const (
 	alert    byte = 48
 	recovery byte = 49
 	ack      byte = 64
+	rejected byte = 65
 )
 
 type Note struct {
@@ -60,6 +63,7 @@ type Store struct {
 type bucket = bolt.Bucket
 
 var root = []byte("monitor.v1")
+var errRejected = errors.New("collector rejected invalid event or snapshot")
 
 func openStore(c Config) (*Store, error) {
 	if e := os.MkdirAll(c.Storage.Dir, 0700); e != nil {
@@ -80,9 +84,11 @@ func openStore(c Config) (*Store, error) {
 			var raw [16]byte
 			rand.Read(raw[:])
 			s.Me.ID = hex.EncodeToString(raw[:])
-			return b.Put([]byte("id"), []byte(s.Me.ID))
+			if e := b.Put([]byte("id"), []byte(s.Me.ID)); e != nil {
+				return e
+			}
 		}
-		return nil
+		return rebuildIndex(b, c.Storage.Limit)
 	})
 	if e != nil {
 		db.Close()
@@ -140,15 +146,12 @@ func bound(b *bucket, prefix string, maxCount int) error {
 	return nil
 }
 func (s *Store) note(b *bucket, n Note) error {
-	if e := bound(b, "notify/", s.c.Storage.Limit); e != nil {
-		return e
-	}
 	id, e := b.NextSequence()
 	if e != nil {
 		return e
 	}
 	n.Key = seqKey("notify/", id)
-	return put(b, n.Key, n)
+	return indexNote(b, n, s.c.Storage.Limit)
 }
 func (s *Store) notes(n int) (out []Note, e error) {
 	e = s.view(func(b *bucket) error { var err error; out, err = list[Note](b, "notify/", n); return err })
@@ -195,6 +198,9 @@ func (s *Store) record(m Monitor, done *Day, events []Event, flush bool, now tim
 			}
 		}
 		for _, ev := range events {
+			if ev.ID == "" {
+				ev.ID = rand.Text()
+			}
 			k := alert
 			if ev.Recovery {
 				k = recovery
@@ -215,13 +221,29 @@ func (s *Store) drain(deliver func(Packet) error) error {
 		return e
 	}
 	for _, p := range a {
+		var result error
 		if !expired(p, time.Now(), s.c) {
-			if e := deliver(p); e != nil {
-				return e
+			result = deliver(p)
+			if result != nil && !errors.Is(result, errRejected) {
+				return result
 			}
 		}
-		if e := s.write(func(b *bucket) error { return b.Delete([]byte(seqKey("send/", p.ID))) }); e != nil {
+		if e := s.write(func(b *bucket) error {
+			if result != nil {
+				if e := bound(b, "rejected/", min(100, s.c.Storage.Limit)); e != nil {
+					return e
+				}
+				p.Created = time.Now().Unix()
+				if e := put(b, seqKey("rejected/", p.ID), p); e != nil {
+					return e
+				}
+			}
+			return b.Delete([]byte(seqKey("send/", p.ID)))
+		}); e != nil {
 			return e
+		}
+		if result != nil {
+			log.Printf("quarantined message id=%d type=%d: %v", p.ID, p.Kind, result)
 		}
 	}
 	return nil
@@ -232,12 +254,20 @@ func (s *Store) register(n Node, now time.Time, sequence ...uint64) error {
 		return errors.New("invalid node")
 	}
 	return s.write(func(b *bucket) error {
-		members, e := list[Member](b, "node/", 1025)
+		if b.Get([]byte("retired/"+n.ID)) != nil {
+			return errors.New("retired identity")
+		}
+		members, e := list[Member](b, "node/", math.MaxInt)
 		if e != nil {
 			return e
 		}
 		var m Member
+		active := 0
 		for _, v := range members {
+			if v.Retired != 0 {
+				continue
+			}
+			active++
 			if v.Node.ID == n.ID {
 				m = v
 			} else if v.Node.Name == n.Name {
@@ -245,15 +275,15 @@ func (s *Store) register(n Node, now time.Time, sequence ...uint64) error {
 			}
 		}
 		if len(sequence) > 0 && sequence[0] < m.Seq {
-			return fmt.Errorf("node %q database rolled back (sequence %d < %d)", n.Name, sequence[0], m.Seq)
+			log.Printf("node %q sequence decreased (%d < %d), checking individual events", n.Name, sequence[0], m.Seq)
 		}
 		if m.First == 0 {
-			if len(members) >= 1024 {
+			if active >= 1024 {
 				return errors.New("node limit")
 			}
 			m.First = now.Unix()
 			if s.c.Notify.Join && n.ID != s.Me.ID {
-				if e = s.note(b, Note{Text: "加入监控 · " + n.Name, At: now.Unix()}); e != nil {
+				if e = s.note(b, Note{Text: "加入监控 · " + n.Name, At: now.Unix(), Group: "join/" + n.ID}); e != nil {
 					return e
 				}
 			}
@@ -264,7 +294,7 @@ func (s *Store) register(n Node, now time.Time, sequence ...uint64) error {
 }
 func (s *Store) touch(b *bucket, m *Member, now time.Time) error {
 	if m.Down && s.c.Notify.Online {
-		if e := s.note(b, Note{Text: "恢复连接 · " + m.Node.Name, At: now.Unix()}); e != nil {
+		if e := s.note(b, Note{Text: "恢复连接 · " + m.Node.Name, At: now.Unix(), Group: "connect/" + m.Node.ID}); e != nil {
 			return e
 		}
 	}
@@ -274,12 +304,12 @@ func (s *Store) touch(b *bucket, m *Member, now time.Time) error {
 }
 func (s *Store) offline(now time.Time) error {
 	return s.write(func(b *bucket) error {
-		ms, e := list[Member](b, "node/", 1024)
+		ms, e := list[Member](b, "node/", math.MaxInt)
 		if e != nil {
 			return e
 		}
 		for _, m := range ms {
-			if m.Down || m.Node.ID == s.Me.ID || now.Sub(time.Unix(m.Last, 0)) < s.c.Notify.Timeout {
+			if m.Retired != 0 || m.Down || m.Node.ID == s.Me.ID || now.Sub(time.Unix(m.Last, 0)) < s.c.Notify.Timeout {
 				continue
 			}
 			m.Down = true
@@ -287,7 +317,7 @@ func (s *Store) offline(now time.Time) error {
 				return e
 			}
 			if s.c.Notify.Offline {
-				if e = s.note(b, Note{Text: fmt.Sprintf("失联 · %s，上次通信 %s", m.Node.Name, clock(m.Last)), At: now.Unix()}); e != nil {
+				if e = s.note(b, Note{Text: fmt.Sprintf("失联 · %s，上次通信 %s", m.Node.Name, clock(m.Last)), At: now.Unix(), Group: "connect/" + m.Node.ID}); e != nil {
 					return e
 				}
 			}
@@ -298,7 +328,7 @@ func (s *Store) offline(now time.Time) error {
 func validNum(v float64) bool { return v >= 0 && v < 1e21 && !math.IsInf(v, 0) }
 func validDay(d Day, now time.Time) bool {
 	_, e := time.Parse(time.DateOnly, d.Date)
-	if e != nil || d.Date > date(now.Add(5*time.Minute)) || d.CPU.Max > 100 || d.CPUSec > 86500 || d.NetSec > 86500 || d.CPUAlerts < 0 || d.NetAlerts < 0 {
+	if e != nil || d.At > now.Unix()+300 || d.Date > date(now.Add(5*time.Minute)) || d.CPU.Max > 100 || d.CPUSec > 86500 || d.NetSec > 86500 || d.CPUAlerts < 0 || d.NetAlerts < 0 {
 		return false
 	}
 	for _, v := range []float64{d.CPU.Max, d.RX.Max, d.TX.Max, d.Total.Max, d.CPUTime, d.CPUSec, d.NetSec, d.In, d.Out} {
@@ -325,14 +355,24 @@ func eventText(n Node, v Event) string {
 	return fmt.Sprintf("%s · %s · %s %s\n%s %.2f%s，阈值 %.2f%s，持续 %ds", state, n.Name, date(time.Unix(v.At, 0)), clock(v.At), metrics[v.Metric], v.Value, unit, v.Limit, unit, v.At-v.Start)
 }
 
-// Seq is a per-node high-water mark. Deliveries are serialized in ascending ID order.
+// The sequence identifies a transport attempt. Restored databases can reuse
+// sequences, so deduplicate by event identity within the delivery lifetime.
+func receiptKey(n Node, v Event) string {
+	if v.ID != "" {
+		return "seen/" + n.ID + "/" + v.ID
+	}
+	// Legacy agents do not send an event ID. Their scalar payload is stable on replay.
+	raw, _ := json.Marshal(v)
+	return fmt.Sprintf("seen/%s/%x", n.ID, sha256.Sum256(raw))
+}
+
 func (s *Store) accept(n Node, p Packet, now time.Time) error {
 	return s.write(func(b *bucket) error {
 		var m Member
 		if e := get(b, "node/"+n.ID, &m); e != nil {
 			return e
 		}
-		if m.Node != n {
+		if m.Retired != 0 || m.Node != n {
 			return errors.New("unregistered node")
 		}
 		if p.Kind == ping {
@@ -341,40 +381,53 @@ func (s *Store) accept(n Node, p Packet, now time.Time) error {
 		if p.ID == 0 {
 			return errors.New("missing sequence")
 		}
-		if p.ID <= m.Seq {
-			return nil
-		}
 		switch p.Kind {
 		case snapshot, final:
 			d := p.Day
 			if !validDay(d, now) || d.Final != (p.Kind == final) {
-				return errors.New("invalid snapshot")
+				return errRejected
 			}
 			key := "day/" + d.Date + "/" + n.ID
 			var prev Day
 			if e := get(b, key, &prev); e != nil {
 				return e
 			}
-			if !prev.Final || d.Final {
+			if (!prev.Final || d.Final) && d.At >= prev.At {
 				if e := put(b, key, d); e != nil {
 					return e
 				}
 			}
 		case alert, recovery:
 			v := p.Event
-			if v.Metric < 0 || v.Metric >= len(metrics) || !validNum(v.Value) || !validNum(v.Limit) || v.Start > v.At || v.Start < 0 || v.At > now.Unix()+300 || v.Recovery != (p.Kind == recovery) {
-				return errors.New("invalid event")
+			if len(v.ID) > 64 || v.Metric < 0 || v.Metric >= len(metrics) || !validNum(v.Value) || !validNum(v.Limit) || v.Start > v.At || v.Start < 0 || v.At > now.Unix()+300 || v.Recovery != (p.Kind == recovery) {
+				return errRejected
 			}
 			if now.Unix()-v.At <= 86400 {
-				note := Note{At: v.At, Text: eventText(n, v), Group: fmt.Sprintf("%s/%d/%d", n.ID, v.Metric, v.Start)}
-				if e := s.note(b, note); e != nil {
-					return e
+				group := fmt.Sprintf("%s/%d/%d", n.ID, v.Metric, v.Start)
+				receipt := receiptKey(n, v)
+				closed := "closed/" + group
+				if b.Get([]byte(receipt)) == nil && b.Get([]byte(closed)) == nil {
+					if e := put(b, receipt, v.At); e != nil {
+						return e
+					}
+					if v.Recovery {
+						if e := put(b, closed, v.At); e != nil {
+							return e
+						}
+					}
+					note := Note{At: v.At, Text: eventText(n, v), Group: group}
+					if v.Recovery && b.Get([]byte(incidentPrefix+group)) != nil {
+						note.Text += fmt.Sprintf("\n异常开始于 %s，当前已恢复", time.Unix(v.Start, 0).In(zone).Format(time.DateTime))
+					}
+					if e := s.note(b, note); e != nil {
+						return e
+					}
 				}
 			}
 		default:
 			return errors.New("unexpected message")
 		}
-		m.Seq = p.ID
+		m.Seq = max(m.Seq, p.ID)
 		return s.touch(b, &m, now)
 	})
 }
@@ -393,16 +446,32 @@ func (s *Store) cleanup(now time.Time) error {
 			k := string(key)
 			prefix, id, _ := strings.Cut(k, "/")
 			switch prefix {
+			case "node":
+				var m Member
+				if e := json.Unmarshal(v, &m); e != nil {
+					return e
+				}
+				if m.Retired != 0 && date(time.Unix(m.Retired, 0)) < cutoff {
+					del = append(del, k)
+				}
 			case "local", "latest", "day", "reported":
 				if strings.Split(id, "/")[0] < cutoff {
 					del = append(del, k)
 				}
-			case "send":
+			case "seen", "closed":
+				var at int64
+				if e := json.Unmarshal(v, &at); e != nil {
+					return e
+				}
+				if now.Unix()-at > 86400 {
+					del = append(del, k)
+				}
+			case "send", "rejected":
 				var p Packet
 				if e := json.Unmarshal(v, &p); e != nil {
 					return e
 				}
-				if expired(p, now, s.c) {
+				if (prefix == "send" && expired(p, now, s.c)) || (prefix == "rejected" && now.Unix()-p.Created > int64(s.c.Storage.Pending)*86400) {
 					del = append(del, k)
 				}
 			case "notify":
@@ -424,8 +493,53 @@ func (s *Store) cleanup(now time.Time) error {
 			return e
 		}
 		for _, k := range del {
+			if strings.HasPrefix(k, "notify/") {
+				if e = deleteNote(b, k); e != nil {
+					return e
+				}
+				continue
+			}
 			if e = b.Delete([]byte(k)); e != nil {
 				return e
+			}
+		}
+		return nil
+	})
+}
+
+// Retirement releases a display name without assigning the old identity's
+// history to its replacement. Keep the deny marker after history expires.
+func (s *Store) retire(id string, now time.Time) error {
+	if !s.c.Server || id == s.Me.ID {
+		return errors.New("only a collector can retire a remote node")
+	}
+	return s.write(func(b *bucket) error {
+		var m Member
+		if e := get(b, "node/"+id, &m); e != nil {
+			return e
+		}
+		if id == "" || m.Node.ID != id {
+			return errors.New("unknown node UUID")
+		}
+		if m.Retired != 0 {
+			return nil
+		}
+		m.Retired = now.Unix()
+		if e := put(b, "node/"+id, m); e != nil {
+			return e
+		}
+		if e := put(b, "retired/"+id, m.Retired); e != nil {
+			return e
+		}
+		notes, e := list[Note](b, "notify/", math.MaxInt)
+		if e != nil {
+			return e
+		}
+		for _, n := range notes {
+			if strings.HasPrefix(n.Group, id+"/") || n.Group == "connect/"+id || n.Group == "join/"+id {
+				if e := deleteNote(b, n.Key); e != nil {
+					return e
+				}
 			}
 		}
 		return nil

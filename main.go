@@ -8,6 +8,7 @@ import (
 	"fmt"
 	bolt "go.etcd.io/bbolt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -22,6 +23,7 @@ const usage = `server-monitor [run|check|version|status|test-notify|cleanup]
 server-monitor cert init --domain monitor.example.com
 server-monitor cert renew --domain monitor.example.com
 server-monitor cert info
+server-monitor node retire UUID
 server-monitor report YYYY-MM-DD [--queue]
 server-monitor import-collector BACKUP.db --replace-collector-data
 Run from the directory containing config.toml and the role PEM.
@@ -81,7 +83,7 @@ func cli(args []string) error {
 		default:
 			return errors.New(usage)
 		}
-	case "import-collector", "run", "status", "cleanup", "report", "test-notify", "check":
+	case "node", "import-collector", "run", "status", "cleanup", "report", "test-notify", "check":
 	default:
 		return errors.New(usage)
 	}
@@ -95,12 +97,18 @@ func cli(args []string) error {
 		}
 		return sender(c).Send(context.Background(), "ServerMonitor · "+c.Node+" 飞书通知测试", rand.Text(), false)
 	}
-	if cmd == "import-collector" || cmd == "status" || cmd == "cleanup" || cmd == "report" {
+	if cmd == "node" || cmd == "import-collector" || cmd == "status" || cmd == "cleanup" || cmd == "report" {
 		s, e := openStore(c)
 		if e != nil {
 			return e
 		}
 		defer s.db.Close()
+		if cmd == "node" {
+			if len(args) != 3 || args[1] != "retire" {
+				return errors.New(usage)
+			}
+			return s.retire(args[2], time.Now())
+		}
 		if cmd == "import-collector" {
 			if !c.Server || len(args) != 3 || args[2] != "--replace-collector-data" {
 				return errors.New(usage)
@@ -131,8 +139,18 @@ func cli(args []string) error {
 				return e
 			}
 			fmt.Printf("%s %s\n%s\n", s.Me.ID, s.Me.Name, b.Get([]byte("monitor")))
-			ms, e := list[Member](b, "node/", 1024)
+			bad, e := list[Packet](b, "rejected/", 100)
+			if e != nil {
+				return e
+			}
+			for _, p := range bad {
+				fmt.Printf("quarantined seq=%d type=%d since=%s\n", p.ID, p.Kind, time.Unix(p.Created, 0).In(zone))
+			}
+			ms, e := list[Member](b, "node/", math.MaxInt)
 			for _, m := range ms {
+				if m.Retired != 0 {
+					continue
+				}
 				fmt.Printf("%s %s last=%s offline=%v\n", m.Node.ID, m.Node.Name, time.Unix(m.Last, 0).In(zone), m.Down)
 			}
 			return e

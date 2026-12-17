@@ -84,6 +84,12 @@ func TestWire(t *testing.T) {
 	if e = exchange(conn, Packet{Kind: register, Node: s.Me}); e != nil {
 		t.Fatal(e)
 	}
+	if e = exchange(conn, Packet{Kind: alert, ID: 1, Event: cpuEvent(time.Now().Add(time.Hour))}); e != errRejected {
+		t.Fatal("expected explicit rejection", e)
+	}
+	if e = exchange(conn, Packet{Kind: alert, ID: 2, Event: cpuEvent(time.Now())}); e != nil {
+		t.Fatal(e)
+	}
 	if e = exchange(conn, Packet{Kind: ping}); e != nil {
 		t.Fatal(e)
 	}
@@ -102,8 +108,8 @@ func TestRollback(t *testing.T) {
 	if e := s.accept(s.Me, Packet{Kind: snapshot, ID: 5, Day: Day{Date: date(now)}}, now); e != nil {
 		t.Fatal(e)
 	}
-	if e := s.register(s.Me, now, 4); e == nil {
-		t.Fatal("stale database accepted")
+	if e := s.register(s.Me, now, 4); e != nil {
+		t.Fatal("restored node must be able to reconnect", e)
 	}
 	if e := s.register(s.Me, now, 5); e != nil {
 		t.Fatal(e)
@@ -197,10 +203,16 @@ func TestFleetLifecycle(t *testing.T) {
 	if e := s.offline(now.Add(7 * time.Minute)); e != nil {
 		t.Fatal(e)
 	}
+	pending, e := s.notes(10)
+	if e != nil || len(pending) != 2 {
+		t.Fatal("expected join and one offline notice", pending, e)
+	}
+	// Simulate successful delivery before the reconnect.
+	must(t, s.write(func(b *bucket) error { return deleteNote(b, pending[1].Key) }))
 	if e := s.register(n, now.Add(8*time.Minute)); e != nil {
 		t.Fatal(e)
 	}
-	if notes, e := s.notes(10); len(notes) != 3 || e != nil {
+	if notes, e := s.notes(10); len(notes) != 2 || e != nil || notes[1].Text != "恢复连接 · A" {
 		t.Fatal(notes, e)
 	}
 }

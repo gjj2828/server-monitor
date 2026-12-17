@@ -9,7 +9,7 @@ import (
 
 func collectorKey(key string) bool {
 	prefix, _, _ := strings.Cut(key, "/")
-	return prefix == "node" || prefix == "notify" || prefix == "reported" || prefix == "day"
+	return prefix == "retired" || prefix == "closed" || prefix == "seen" || prefix == "node" || prefix == "notify" || prefix == "reported" || prefix == "day"
 }
 
 // Import only collector-owned records. Never copy a host's UUID or sampler
@@ -43,12 +43,15 @@ func (s *Store) importCollector(path string) error {
 			if e := dst.SetSequence(max(src.Sequence(), dst.Sequence())); e != nil {
 				return e
 			}
-			return src.ForEach(func(k, v []byte) error {
+			if e := src.ForEach(func(k, v []byte) error {
 				if collectorKey(string(k)) {
 					return dst.Put(k, v)
 				}
 				return nil
-			})
+			}); e != nil {
+				return e
+			}
+			return rebuildIndex(dst, s.c.Storage.Limit)
 		})
 	})
 }

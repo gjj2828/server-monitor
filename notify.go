@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -126,35 +127,51 @@ type batch struct {
 
 func (s *Store) nextBatch(now time.Time) (batch, error) {
 	var notes []Note
+	var expiredKeys []string
 	e := s.view(func(b *bucket) error {
 		cur := b.Cursor()
-		prefix := []byte("notify/")
-		for k, v := cur.Seek(prefix); bytes.HasPrefix(k, prefix) && len(notes) < 100; k, v = cur.Next() {
+		prefix := []byte(duePrefix)
+		end := []byte(fmt.Sprintf("%s%020d/", duePrefix, now.Unix()+1))
+		for k, v := cur.Seek(prefix); bytes.HasPrefix(k, prefix) && bytes.Compare(k, end) < 0 && len(notes)+len(expiredKeys) < 100; k, v = cur.Next() {
 			var n Note
-			if err := json.Unmarshal(v, &n); err != nil {
+			if err := json.Unmarshal(b.Get(v), &n); err != nil {
 				return err
 			}
 			ttl := int64(86400)
 			if n.Report {
 				ttl *= int64(s.c.Storage.Pending)
 			}
-			if now.Unix()-n.At > ttl || now.Unix() < n.RetryAt {
+			if now.Unix()-n.At > ttl {
+				expiredKeys = append(expiredKeys, n.Key)
 				continue
 			}
 			notes = append(notes, n)
 		}
 		return nil
 	})
+	// Avoid repeatedly decoding expired queue entries until the daily sweep.
+	if e == nil && len(expiredKeys) > 0 {
+		e = s.write(func(b *bucket) error {
+			for _, key := range expiredKeys {
+				if err := deleteNote(b, key); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
 	if e != nil || len(notes) == 0 {
 		return batch{}, e
 	}
+	// Preserve FIFO among ready items, including retries that are now due.
+	sort.Slice(notes, func(i, j int) bool { return notes[i].Key < notes[j].Key })
 	report := notes[0].Report
 	if !report && now.Sub(time.Unix(notes[0].At, 0)) < s.c.Notify.Merge {
 		return batch{}, nil
 	}
 	var a batch
 	var lines []string
-	groups := map[string]int{}
+
 	size := 0
 	for _, n := range notes {
 		if n.BatchID != notes[0].BatchID || n.Report != report || size+len(n.Text)+2 > 6400 {
@@ -162,12 +179,7 @@ func (s *Store) nextBatch(now time.Time) (batch, error) {
 		}
 		a.Notes = append(a.Notes, n)
 		size += len(n.Text) + 2
-		if i, ok := groups[n.Group]; ok && n.Group != "" {
-			lines[i] = n.Text
-		} else {
-			groups[n.Group] = len(lines)
-			lines = append(lines, n.Text)
-		}
+		lines = append(lines, n.Text)
 		if report || s.c.Notify.Merge == 0 {
 			break
 		}
@@ -184,12 +196,22 @@ func (s *Store) nextBatch(now time.Time) (batch, error) {
 func (s *Store) retryBatch(a batch, now time.Time) error {
 	return s.write(func(b *bucket) error {
 		for _, n := range a.Notes {
-			if b.Get([]byte(n.Key)) == nil {
+			var pending Note
+			if e := get(b, n.Key, &pending); e != nil {
+				return e
+			}
+			if pending.Key == "" || pending.Attempts != n.Attempts {
 				continue
+			}
+			if e := b.Delete(dueKey(n)); e != nil {
+				return e
 			}
 			n.BatchID = a.ID
 			n.RetryAt = now.Unix() + int64(min(300, 5<<min(n.Attempts, 6)))
 			n.Attempts++
+			if e := b.Put(dueKey(n), []byte(n.Key)); e != nil {
+				return e
+			}
 			if e := put(b, n.Key, n); e != nil {
 				return e
 			}
@@ -221,7 +243,7 @@ func (s *Store) deliver(ctx context.Context, f Sender) {
 			} else {
 				e = s.write(func(b *bucket) error {
 					for _, n := range current.Notes {
-						if e := b.Delete([]byte(n.Key)); e != nil {
+						if e := deleteNote(b, n.Key); e != nil {
 							return e
 						}
 					}
