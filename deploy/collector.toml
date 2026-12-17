@@ -1,0 +1,7 @@
+node_id = "香港-01"
+is_collector = true
+
+[feishu]
+app_id = "cli_REPLACE_ME"
+app_secret = "REPLACE_ME"
+open_id = "ou_REPLACE_ME"

@@ -1,0 +1,53 @@
+# 普通节点。汇总端请用 collector.toml 中的 is_collector 和 feishu 取代 collector。
+node_id = "东京-01"
+collector = "monitor.example.com"
+
+[monitor]
+interval = "10s"
+interfaces = [] # 自动选择默认路由。多张网卡如 ["eth0", "eth1"] 合计一次
+
+[alert]
+# 阈值 0 表示只统计，不告警。1 GB = 10^9 字节
+cpu_percent = 90
+inbound_mbps = 0
+outbound_mbps = 0
+total_mbps = 20
+daily_inbound_gb = 0
+daily_outbound_gb = 0
+daily_total_gb = 0
+cpu_duration = "10s"
+network_duration = "10s"
+cooldown = "30m" # 0s 禁止重复提醒
+recovery = true
+recovery_ratio = 0.9
+recovery_duration = "60s"
+
+[network]
+port = 29443
+heartbeat = "60s"
+report_interval = "5m"
+discovery_interval = "60s"
+reconnect_min = "3s"
+reconnect_max = "60s"
+
+[notify]
+node_join = false
+node_offline = false
+node_online = false
+offline_timeout = "5m"
+merge_window = "5s"
+max_per_second = 1
+max_per_minute = 20
+
+[report]
+enabled = true
+time = "06:00"
+format = "card" # text 可发送纯文本
+
+[storage]
+dir = "./data"
+daily_retention_days = 60
+pending_retention_days = 7
+max_pending_messages = 10000
+cleanup_interval = "24h"
+auto_compact = true
